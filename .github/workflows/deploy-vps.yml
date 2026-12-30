@@ -1,0 +1,87 @@
+name: Deploy Matrimonial Frontend to VPS
+
+# Same flow as portal-app-frontend: on push to main, SSH to the VPS,
+# update the code in /home/jeki/apps/matrimonial-app-frontend, write .env
+# from secrets, build with Next.js and (re)start it under pm2.
+# Runs as jeki (not root) so files and pm2 stay owned by jeki.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-matrimonial-frontend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to VPS via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          NEXTAUTH_URL: ${{ secrets.NEXTAUTH_URL }}
+          NEXTAUTH_SECRET: ${{ secrets.NEXTAUTH_SECRET }}
+          API_URL: ${{ secrets.API_URL }}
+          STORAGE_SERVICE_URL: ${{ secrets.STORAGE_SERVICE_URL }}
+          STORAGE_API_KEY: ${{ secrets.STORAGE_API_KEY }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: jeki
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: 22
+          timeout: 60s
+          command_timeout: 20m
+          envs: NEXTAUTH_URL,NEXTAUTH_SECRET,API_URL,STORAGE_SERVICE_URL,STORAGE_API_KEY
+          script: |
+            set -e
+            APP=matrimonial-app-frontend
+            APP_DIR=/home/jeki/apps/$APP
+            REPO=git@github.com:panchal-samaj-14-chokhra-app/$APP.git
+            PORT=3005
+
+            # Stop before touching anything if a secret is missing
+            for v in NEXTAUTH_URL NEXTAUTH_SECRET API_URL; do
+              eval "val=\${$v:-}"
+              [ -n "$val" ] || { echo "❌ Secret $v is not set — nothing changed"; exit 1; }
+            done
+
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            ssh-keygen -F github.com >/dev/null 2>&1 || ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+            if [ ! -d "$APP_DIR/.git" ]; then
+              git clone "$REPO" "$APP_DIR"
+            fi
+            cd "$APP_DIR"
+            git remote set-url origin "$REPO"
+            git fetch origin main
+            git reset --hard origin/main
+            echo "Deploying $(git log --oneline -1)"
+
+            # .env is gitignored: write it from secrets every deploy
+            {
+              printf 'NODE_ENV=production\n'
+              printf 'NEXTAUTH_URL=%s\n' "$NEXTAUTH_URL"
+              printf 'NEXTAUTH_SECRET=%s\n' "$NEXTAUTH_SECRET"
+              printf 'API_URL=%s\n' "$API_URL"
+              printf 'STORAGE_SERVICE_URL=%s\n' "${STORAGE_SERVICE_URL:-http://127.0.0.1:1080}"
+              printf 'STORAGE_API_KEY=%s\n' "$STORAGE_API_KEY"
+            } > .env
+            chmod 600 .env
+
+            rm -rf .next
+            npm ci --no-audit --no-fund
+            npm run build
+
+            PORT=$PORT pm2 restart $APP --update-env || PORT=$PORT pm2 start npm --name $APP -- start
+            pm2 save
+
+            sleep 5
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/ || true)
+            echo "http://127.0.0.1:$PORT/ -> $code"
+            pm2 logs $APP --lines 15 --nostream || true
+            [ "$code" != "000" ] && [ "$code" -lt 500 ] || { echo "❌ app not answering"; exit 1; }
+            echo "✅ Matrimonial frontend deployed: $(git log --oneline -1)"
